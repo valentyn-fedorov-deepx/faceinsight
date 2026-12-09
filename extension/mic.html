@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="uk">
+<head>
+<meta charset="utf-8">
+<title>FaceInsight · дозвіл на мікрофон</title>
+<link rel="stylesheet" href="theme.css">
+<style>body { max-width: 560px; margin: 60px auto; } .big { font-size: 42px; margin-bottom: 10px; }</style>
+</head>
+<body class="fi-page">
+  <div class="fi-card">
+    <div class="big">🎙</div>
+    <h1 class="fi-h1">Дозвольте мікрофон один раз</h1>
+    <div class="fi-sub">Розпізнавання вашої мови працює локально, але Chrome має запитати дозвіл на
+      мікрофон саме для розширення. У фоновій сторінці запит показати нема де - тому ця вкладка.</div>
+    <button class="fi-btn primary wide" id="ask">Запитати дозвіл</button>
+    <div class="fi-note" id="state" style="margin-top:12px"></div>
+  </div>
+<script>
+  const state = document.getElementById('state');
+  document.getElementById('ask').onclick = async () => {
+    state.textContent = 'чекаю на ваш вибір у вікні Chrome…';
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      stream.getTracks().forEach((track) => track.stop());
+      state.innerHTML = '<b style="color:var(--ok)">Дозволено.</b> Поверніться на вкладку Meet і натисніть'
+        + ' «Записувати мову» ще раз. Цю вкладку можна закрити.';
+    } catch (error) {
+      state.innerHTML = '<span class="fi-warn">Не вдалося: ' + error.message
+        + '. Якщо ви випадково відмовили - натисніть на замок біля адреси й дозвольте мікрофон.</span>';
+    }
+  };
+</script>
+</body>
+</html>

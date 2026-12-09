@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="uk">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FaceInsight</title>
+<link rel="stylesheet" href="/static/theme.css">
+<style>
+  .fi-wrap { max-width: 1120px; }
+  .fi-hero { display: grid; grid-template-columns: 1.3fr 1fr; gap: 14px; margin-bottom: 20px; }
+  @media (max-width: 820px) { .fi-hero { grid-template-columns: 1fr; } }
+  .fi-hero h2 { font-size: 15px; margin: 0 0 6px; }
+  .fi-cta { display: flex; gap: 8px; margin-top: 12px; flex-wrap: wrap; }
+  a.fi-btn { text-decoration: none; display: inline-block; }
+  .job { display: flex; align-items: center; gap: 9px; padding: 7px 0; border-top: 1px solid var(--line); }
+  .job:first-of-type { border-top: none; }
+  .job a { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .num { font-variant-numeric: tabular-nums; color: var(--text-dim); }
+  .fi-table-card { background: var(--bg-raised); border: 1px solid var(--line);
+    border-radius: var(--radius); padding: 14px 4px 6px; }
+  .acts { display: flex; gap: 5px; justify-content: flex-end; }
+  code { background: var(--bg-sunken); border: 1px solid var(--line); border-radius: 5px;
+    padding: 1px 6px; font-size: 12px; color: var(--text-dim); }
+</style>
+</head>
+<body class="fi-page"><div class="fi-wrap">
+  <div class="fi-topbar">
+    <span class="fi-logo"></span><span class="fi-brand">FaceInsight</span>
+    <nav><a class="fi-link" href="/live">живий аналіз</a><a class="fi-link" href="/mock">демо</a></nav>
+  </div>
+
+  <h1 class="fi-h1">Аналіз зустрічей на вашому комп'ютері</h1>
+  <div class="fi-sub">Емоції, увага й теми розмови в реальному часі, стенограма без субтитрів Meet
+    і 3D-аватар, який відтворює рухи зі справжньої розмови. Відео нікуди не надсилається.</div>
+
+  <div class="fi-stats" id="stats"></div>
+
+  <div class="fi-hero">
+    <div class="fi-card">
+      <h2>Почати</h2>
+      <div class="fi-note">У зустрічі Google Meet працює розширення: воно саме знаходить плитки
+        учасників, підписує їх іменами й пише кадри для 3D. Без Meet є сторінка живого аналізу
+        з власною камерою.</div>
+      <div class="fi-cta">
+        <a class="fi-btn primary" href="/live">Живий аналіз</a>
+        <a class="fi-btn" href="/mock">Перевірка без камери</a>
+      </div>
+      <div class="fi-note" style="margin-top:12px">Розширення: <code>chrome://extensions</code> →
+        «Завантажити розпаковане» → <code>G:\faceinsight\extension</code></div>
+    </div>
+    <div class="fi-card">
+      <h2>3D-аватари</h2>
+      <div id="jobs" class="fi-note">завдань немає</div>
+    </div>
+  </div>
+
+  <div class="fi-section-title">Зустрічі</div>
+  <div class="fi-table-card">
+    <table class="fi-table" id="sessions"><thead><tr>
+      <th>Початок</th><th>Назва</th><th>Режим</th><th>Хвилин</th><th>Кадрів</th><th>Реплік</th><th></th>
+    </tr></thead><tbody></tbody></table>
+  </div>
+
+<script>
+  const fmt = (ts) => new Date(ts * 1000).toLocaleString('uk-UA', { dateStyle: 'short', timeStyle: 'short' });
+  const TAG = { 'готово': 'ok', 'помилка': 'danger' };
+  // Скільки триває завдання: показуємо замість порожнього очікування, щоб було видно, що воно живе.
+  const since = (ts) => {
+    if (!ts) return '';
+    const minutes = Math.floor((Date.now() / 1000 - ts) / 60);
+    return minutes < 1 ? 'щойно' : (minutes < 60 ? minutes + ' хв' : Math.floor(minutes / 60) + ' год');
+  };
+
+  function stat(value, label, kind) {
+    return `<div class="fi-stat ${kind || ''}"><div class="fi-stat-value">${value}</div>
+            <div class="fi-stat-label">${label}</div></div>`;
+  }
+
+  async function refresh() {
+    let health = null;
+    try {
+      health = await (await fetch('/health')).json();
+    } catch (error) {
+      document.getElementById('stats').innerHTML = stat('офлайн', 'сервіс не відповідає', 'warn');
+      return;
+    }
+    const { jobs } = await (await fetch('/api/avatar/jobs')).json();
+    const { sessions } = await (await fetch('/api/sessions')).json();
+    const list = Object.entries(jobs || {}).filter(([id]) => !id.startsWith('replay_'));
+    const ready = list.filter(([, job]) => job['стан'] === 'готово').length;
+
+    document.getElementById('stats').innerHTML = [
+      stat(sessions.length, 'зустрічей збережено'),
+      stat(health['кадрів'] || 0, 'кадрів проаналізовано'),
+      stat(health['кадрів'] ? (health['мс на кадр'] || 0) + ' мс' : '—', 'на кадр',
+            health['кадрів'] ? 'ok' : ''),
+      stat(ready + ' / ' + list.length, 'аватарів готові'),
+      stat(health['мова'] === 'не завантажено' ? 'спить' : health['мова'], 'розпізнавання мови',
+            health['мова'] === 'не завантажено' ? '' : 'ok'),
+    ].join('');
+
+    document.getElementById('jobs').innerHTML = list.length
+      ? list.map(([id, job]) => {
+          const state = job['стан'] || '?';
+          const retry = (state === 'помилка' && job['запис'])
+            ? `<button class="fi-btn ghost" data-retry="${job['сесія']}" data-capture="${job['запис']}">перезібрати</button>`
+            : `<span class="num" style="font-size:11px">${since(job['створено'])}</span>`;
+          return `<div class="job"><a class="fi-link" href="/avatar/${id}" title="${id}">${id.replace(/^meet_/, '')}</a>
+                  <span class="fi-tag ${TAG[state] || 'warn'}">${state}</span>${retry}</div>`;
+        }).join('')
+      : 'Завдань немає. Запис для аватара вмикається в розширенні («Кадри» чи «3D») або на сторінці живого аналізу.';
+
+    document.querySelector('#sessions tbody').innerHTML = sessions.map((session) => {
+      const minutes = session.ended_at ? ((session.ended_at - session.started_at) / 60).toFixed(1)
+                                       : '<span class="fi-tag ok">триває</span>';
+      return `<tr>
+        <td class="num">${fmt(session.started_at)}</td>
+        <td>${session.title || '—'}</td>
+        <td class="num">${session.consent_mode || '—'}</td>
+        <td class="num">${minutes}</td>
+        <td class="num">${session.frames}</td>
+        <td class="num">${session.captions}</td>
+        <td><div class="acts">
+          <a class="fi-btn" href="/report/${session.id}">звіт</a>
+          <a class="fi-btn ghost" href="/api/export/${session.id}.csv">CSV</a>
+          <button class="fi-btn ghost" data-id="${session.id}">видалити</button>
+        </div></td></tr>`;
+    }).join('') || '<tr><td colspan="7" class="fi-empty">Зустрічей ще немає - почніть із живого аналізу.</td></tr>';
+  }
+
+  document.addEventListener('click', async (event) => {
+    const retry = event.target.dataset && event.target.dataset.retry;
+    if (retry) {
+      event.target.textContent = 'запускаю…';
+      await fetch('/api/avatar/build', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ session_id: retry, 'запис': event.target.dataset.capture, dfov: 58 }) });
+      refresh();
+      return;
+    }
+    const id = event.target.dataset && event.target.dataset.id;
+    if (!id) return;
+    if (!confirm('Видалити зустріч ' + id + ' разом з усіма її даними?')) return;
+    await fetch('/api/session/delete', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                                         body: JSON.stringify({ session_id: id }) });
+    refresh();
+  });
+
+  refresh();
+  setInterval(refresh, 5000);
+</script>
+</div></body>
+</html>

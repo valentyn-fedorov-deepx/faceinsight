@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="uk">
+<head>
+<meta charset="utf-8">
+<title>FaceInsight · запис для 3D-аватара</title>
+<link rel="stylesheet" href="theme.css">
+<style>
+  body { max-width: 860px; margin: 0 auto; }
+  .stage { display: grid; grid-template-columns: 1fr 300px; gap: 18px; align-items: start; }
+  video { width: 100%; border-radius: var(--radius); background: #000; aspect-ratio: 16/9; object-fit: cover; }
+  ol { margin: 0; padding-left: 18px; color: var(--text-dim); font-size: 13px; }
+  ol li { margin-bottom: 7px; }
+  ol li b { color: var(--text); }
+  .track { height: 6px; border-radius: 99px; background: var(--bg-sunken); overflow: hidden; margin: 12px 0 6px; }
+  .track i { display: block; height: 100%; width: 0; background: var(--accent); transition: width .3s linear; }
+  .big { font-size: 34px; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .steps { display: flex; flex-direction: column; gap: 8px; margin-top: 14px; }
+  .step { display: flex; gap: 9px; align-items: flex-start; font-size: 12.5px; color: var(--text-faint); }
+  .step .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--line-strong); margin-top: 5px; flex: none; }
+  .step.active { color: var(--text); } .step.active .dot { background: var(--accent); }
+  .step.done { color: var(--text-dim); } .step.done .dot { background: var(--ok); }
+  .step.fail .dot { background: var(--danger); }
+</style>
+</head>
+<body class="fi-page">
+  <h1 class="fi-h1">Запис для 3D-аватара</h1>
+  <div class="fi-sub">60 секунд із вашої камери, далі збірка моделі локально. Відео нікуди не надсилається,
+    крім сервісу на цьому ж комп'ютері.</div>
+
+  <div class="stage">
+    <div>
+      <video id="view" autoplay muted playsinline></video>
+      <div class="track"><i id="bar"></i></div>
+      <div class="fi-row" style="justify-content:space-between">
+        <span class="big" id="timer">60</span>
+        <div class="fi-row">
+          <button class="fi-btn" id="camera">Увімкнути камеру</button>
+          <button class="fi-btn primary" id="record" disabled>Записати 60 секунд</button>
+        </div>
+      </div>
+      <div class="fi-warn" id="error"></div>
+    </div>
+
+    <div>
+      <div class="fi-card">
+        <div class="fi-section-title">Що робити під час запису</div>
+        <ol>
+          <li><b>0-15 с:</b> дивіться в камеру, спокійне обличчя - з цього береться ваша нейтраль.</li>
+          <li><b>15-35 с:</b> <b>повільно</b> поверніть голову ліворуч до упору, потім праворуч. Повільно - бо
+            на швидкому повороті кадри змазуються і трекінг сідає.</li>
+          <li><b>35-45 с:</b> нахиліть голову вгору й вниз.</li>
+          <li><b>45-60 с:</b> говоріть, усміхніться, підніміть брови - це дає міміку для керування.</li>
+        </ol>
+      </div>
+      <div class="fi-card" style="margin-top:12px">
+        <div class="fi-section-title">Хід збірки</div>
+        <div class="steps" id="steps"></div>
+        <div class="fi-note" id="hint" style="margin-top:10px">
+          Швидкий профіль: близько 14 хвилин. Виміряно, що повна збірка (понад годину) дає ту саму якість
+          у межах 0.1 dB - стеля тут у самому записі, а не в обчисленнях.</div>
+        <a class="fi-btn primary wide" id="open" style="margin-top:12px; display:none; text-align:center;
+           text-decoration:none">Відкрити аватар</a>
+      </div>
+    </div>
+  </div>
+
+<script src="recorder.js"></script>
+</body>
+</html>

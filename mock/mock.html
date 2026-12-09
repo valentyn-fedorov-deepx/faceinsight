@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="uk">
+<head>
+<meta charset="utf-8">
+<title>FaceInsight - перевірка без Meet</title>
+<link rel="stylesheet" href="/static/theme.css">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  .fi-wrap { max-width: 1120px; padding-right: 360px; }
+  @media (max-width: 900px) { .fi-wrap { padding-right: 0; } }
+  video { width: 100%; max-width: 520px; border-radius: var(--radius-sm); background: #000; display: block; }
+  .caps div { white-space: pre-line; margin-bottom: 8px; color: var(--text-dim); font-size: 13px; }
+  .caps div:last-child { margin-bottom: 0; }
+  .cols { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; align-items: start; }
+  @media (max-width: 760px) { .cols { grid-template-columns: 1fr; } }
+  .fi-card h2 { font-size: 14px; margin: 0 0 9px; }
+</style>
+</head>
+<body class="fi-page"><div class="fi-wrap">
+  <div class="fi-topbar">
+    <span class="fi-logo"></span><span class="fi-brand">FaceInsight</span>
+    <nav><a class="fi-link" href="/">сесії</a><a class="fi-link" href="/live">живий аналіз</a></nav>
+  </div>
+
+  <h1 class="fi-h1">Перевірка конвеєра без Google Meet</h1>
+  <div class="fi-sub">Сторінка імітує зустріч: плитка учасника з обличчям і блок «субтитрів».
+    Панель праворуч - та сама, що працює в Meet, і ходить до того ж локального сервісу.
+    Зручно переконатись, що все живе, коли зустрічі під рукою немає.</div>
+
+  <div class="cols">
+    <div class="fi-card">
+      <h2>Плитка учасника</h2>
+      <video id="tile" src="/media/sample.mp4" autoplay loop muted playsinline></video>
+    </div>
+    <div class="fi-card">
+      <h2>Субтитри</h2>
+      <div class="caps" aria-label="Captions">
+        <div>Валентин
+Показую, як працює панель аналізу емоцій у реальному часі</div>
+        <div>Колега
+А звіт після зустрічі теж буде з графіками уваги?</div>
+      </div>
+    </div>
+  </div>
+
+<script src="/static/capture.js"></script>
+<script src="/static/panel.js"></script>
+<script>
+  // Та сама логіка, що й у розширенні, але без service worker: сторінка сама ходить до сервісу.
+  const SERVER = '';
+  const panel = new FaceInsightPanel();
+  panel.setHealth('ok', 'сервіс готовий');
+  let sessionId = null;
+  let running = false;
+
+  async function call(path, payload) {
+    const options = payload ? { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify(payload) } : {};
+    const response = await fetch(SERVER + path, options);
+    return response.json();
+  }
+
+  const capture = new FaceInsightCapture({
+    fps: 4,
+    size: 320,
+    onTiles(tiles) { if (running) panel.setStatus(`сесія активна · плиток: ${tiles.length}`); },
+    async sendFrame(payload) {
+      if (!running) return;
+      const result = await call('/api/frame', { session_id: sessionId, ...payload });
+      if (result && !result.error) panel.pushFrame(payload.participant_id, payload.name, result);
+    },
+  });
+
+  async function sendCaptions() {
+    for (const block of document.querySelectorAll('.caps div')) {
+      const parts = block.innerText.split('\n').map((s) => s.trim()).filter(Boolean);
+      if (parts.length < 2 || block.dataset.sent) continue;
+      block.dataset.sent = '1';
+      await call('/api/caption', { session_id: sessionId, speaker: parts[0], text: parts.slice(1).join(' '), ts: Date.now() });
+    }
+  }
+
+  panel.onToggle = async () => {
+    if (running) {
+      running = false;
+      capture.stop();
+      const result = await call('/api/session/stop', { session_id: sessionId });
+      panel.setRunning(false);
+      panel.setStatus('перевірку завершено');
+      panel.setResult([{ label: 'Звіт по перевірці', href: result.report, hint: 'емоції, увага, теми' }]);
+      return;
+    }
+    const session = await call('/api/session/start', { meet_id: 'mock', title: 'Перевірка', consent_mode: 'self' });
+    sessionId = session.session_id;
+    running = true;
+    panel.setRunning(true);
+    capture.start();
+    await sendCaptions();
+    setInterval(async () => {
+      const live = await call('/api/live?session_id=' + sessionId);
+      if (live && !live.error) panel.renderTopics(live['теми'], live['останні репліки']);
+    }, 3000);
+  };
+
+  panel.setStatus('готово · натисніть «Старт»');
+</script>
+</div></body>
+</html>

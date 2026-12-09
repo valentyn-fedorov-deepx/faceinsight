@@ -1,0 +1,65 @@
+{
+  "manifest_version": 3,
+  "name": "FaceInsight for Meet",
+  "version": "1.3.1",
+  "description": "Одна кнопка: аналіз емоцій, уваги й мови на зустрічі Google Meet, а після неї - звіт і 3D-аватар із траєкторією погляду. Усе локально.",
+  "permissions": [
+    "activeTab",
+    "offscreen",
+    "storage",
+    "tabCapture",
+    "tabs"
+  ],
+  "host_permissions": [
+    "https://meet.google.com/*",
+    "http://127.0.0.1:8750/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://meet.google.com/*"
+      ],
+      "js": [
+        "audiopump.js",
+        "capture.js",
+        "panel.js",
+        "content.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ],
+  "action": {
+    "default_title": "FaceInsight: увімкнути запис мови на цій вкладці",
+    "default_icon": {
+      "16": "icon16.png",
+      "48": "icon48.png",
+      "128": "icon128.png"
+    }
+  },
+  "web_accessible_resources": [
+    {
+      "resources": [
+        "theme.css"
+      ],
+      "matches": [
+        "https://meet.google.com/*"
+      ]
+    }
+  ],
+  "icons": {
+    "16": "icon16.png",
+    "48": "icon48.png",
+    "128": "icon128.png"
+  },
+  "commands": {
+    "toggle-audio": {
+      "suggested_key": {
+        "default": "Alt+Shift+M"
+      },
+      "description": "Увімкнути або вимкнути запис мови на цій вкладці"
+    }
+  }
+}

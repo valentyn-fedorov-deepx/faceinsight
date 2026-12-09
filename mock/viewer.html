@@ -1,0 +1,809 @@
+<!doctype html>
+<html lang="uk">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FaceInsight · розмова у 3D</title>
+<link rel="stylesheet" href="/static/theme.css">
+<style>
+  html, body { height: 100%; margin: 0; }
+  body { background: var(--bg-sunken); overflow: hidden; font: 12px var(--font); color: var(--text); }
+  .layout { position: absolute; inset: 0 0 92px 0; display: flex; gap: 10px; padding: 10px 10px 0; }
+  .pane { position: relative; border: 1px solid var(--line); border-radius: var(--radius-sm); overflow: hidden;
+    background: #05080f; }
+  .video-pane { flex: 0 0 auto; aspect-ratio: 1 / 1; height: 100%; max-width: 40%; }
+  .video-pane video { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .scene-pane { flex: 1 1 auto; min-width: 0; }
+  canvas { width: 100%; height: 100%; display: block; cursor: grab; }
+  canvas.dragging { cursor: grabbing; }
+  @media (max-width: 760px) {
+    .layout { flex-direction: column; inset: 0 0 112px 0; }
+    .video-pane { height: auto; width: 46%; align-self: center; }
+  }
+  .tag { position: absolute; left: 10px; top: 10px; font-size: 11px; padding: 2px 9px; border-radius: 99px;
+    background: rgba(5,8,15,.72); border: 1px solid var(--line); color: var(--text-dim); }
+  .legend { position: absolute; left: 12px; top: 10px; display: flex; flex-direction: column; gap: 4px; }
+  .zone { font-weight: 600; font-size: 12.5px; }
+  .stat { color: var(--text-dim); font-size: 11.5px; }
+  .hud { position: absolute; left: 0; right: 0; bottom: 0; height: 92px; padding: 10px 12px;
+    box-sizing: border-box; display: flex; flex-direction: column; gap: 8px; }
+  .row { display: flex; align-items: center; gap: 10px; }
+  .time { font-variant-numeric: tabular-nums; color: var(--text-dim); min-width: 92px; }
+  .track { flex: 1; position: relative; display: flex; align-items: center; }
+  .bands { position: absolute; left: 0; right: 0; top: 2px; height: 6px; border-radius: 99px; overflow: hidden;
+    pointer-events: none; opacity: .85; }
+  .mood-band { top: 10px; height: 5px; opacity: .9; }
+  .track { height: 17px; }
+  .subs { position: absolute; left: 10px; right: 10px; bottom: 12px; text-align: center; font-size: 14px;
+    line-height: 1.35; color: #fff; text-shadow: 0 1px 3px #000, 0 0 8px rgba(0,0,0,.9); pointer-events: none; }
+  .subs b { color: #93c5fd; font-weight: 600; }
+  .mood { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text); }
+  .mood i { width: 8px; height: 8px; border-radius: 50%; display: block; }
+  input[type=range] { width: 100%; appearance: none; background: transparent; height: 17px; margin: 0;
+    position: relative; z-index: 1; }
+  input[type=range]::-webkit-slider-runnable-track { background: transparent; height: 17px; }
+  input[type=range]::-webkit-slider-thumb { appearance: none; margin-top: 2px; width: 13px; height: 13px;
+    border-radius: 50%; background: #fff; border: none; box-shadow: 0 0 0 3px rgba(2,6,23,.8); cursor: pointer; }
+  .toggles { display: flex; gap: 6px; flex-wrap: wrap; }
+  .err { position: absolute; inset: 0; display: grid; place-items: center; padding: 30px; text-align: center;
+    color: var(--text-dim); font: 13px var(--font); }
+</style>
+</head>
+<body>
+<div class="layout">
+  <div class="pane video-pane"><video id="video" muted playsinline loop preload="auto"></video>
+    <span class="tag">запис розмови</span><div class="subs" id="subs" hidden></div></div>
+  <div class="pane scene-pane"><canvas id="gl"></canvas>
+    <div class="legend"><div class="zone" id="zone">—</div><div class="mood" id="mood" hidden></div>
+      <div class="stat" id="stat"></div></div></div>
+</div>
+<div class="hud">
+  <div class="row">
+    <button class="fi-btn primary" id="play" style="min-width:86px">Пауза</button>
+    <span class="time" id="time">00:00 / 00:00</span>
+    <div class="track" title="верхня смуга - увага (зелене - в екран), нижня - емоції">
+      <div class="bands" id="bands"></div><div class="bands mood-band" id="moodBands"></div>
+      <input type="range" id="scrub" min="0" max="0" value="0"></div>
+  </div>
+  <div class="row toggles">
+    <button class="fi-btn" data-toggle="rays">промені</button>
+    <button class="fi-btn" data-toggle="trail">слід погляду</button>
+    <button class="fi-btn" data-toggle="screen">екран</button>
+    <button class="fi-btn ghost" id="front">анфас</button>
+    <button class="fi-btn ghost" id="side">збоку</button>
+    <button class="fi-btn ghost" id="reset">загальний план</button>
+    <span class="stat" id="help" style="margin-left:auto">тягніть мишею · колесо - масштаб · пробіл - пауза · стрілки - кадр</span>
+  </div>
+</div>
+<div class="err" id="err" hidden></div>
+
+<script>
+// ---------------------------------------------------------------------------------------------
+// Розмова у 3D. Голова - справжні гаусіани навченої моделі (Gaussian Splatting), а не хмара точок:
+// кожна має форму й орієнтацію, тож разом вони дають суцільну поверхню. Рухи - лінійний скінінг
+// по п'яти суглобах FLAME у вершинному шейдері: на кадр приходить шість матриць, а коваріація кожної
+// гаусіани повертається разом із суглобами. Ліворуч - запис розмови, і саме він задає час: сцена
+// показує той кадр, який зараз грає відео, тож вони не розходяться.
+// ---------------------------------------------------------------------------------------------
+const subject = new URLSearchParams(location.search).get('subject') || '';
+const EMOTION_COLORS = {
+  'радість': '#4ade80', 'сум': '#60a5fa', 'здивування': '#fbbf24', 'страх': '#c084fc',
+  'гнів': '#f87171', 'огида': '#a3e635', 'презирство': '#fb923c', 'нейтральність': '#94a3b8',
+  'немає обличчя': '#334155', 'профіль': '#475569',
+};
+let timeline = null;  // покадрові час і емоція + репліки зустрічі (якщо аватар зібрано з неї)
+const canvas = document.getElementById('gl');
+const video = document.getElementById('video');
+const gl = canvas.getContext('webgl2', { antialias: false, alpha: false, premultipliedAlpha: false });
+const show = { trail: true, screen: true, rays: true };
+let scene = null, anim = null, count = 0, frame = 0, useVideo = false, clockStart = 0, playing = true;
+
+function fail(text) {
+  document.getElementById('err').hidden = false;
+  document.getElementById('err').textContent = text;
+  document.querySelector('.layout').style.opacity = .15;
+}
+if (!gl) fail('Браузер не підтримує WebGL2 - 3D-сцену показати нема чим.');
+
+// ---------- математика ----------
+const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const norm = (a) => { const l = Math.hypot(...a) || 1; return [a[0] / l, a[1] / l, a[2] / l]; };
+function perspective(fov, aspect, near, far) {
+  const f = 1 / Math.tan(fov / 2), d = near - far;
+  return new Float32Array([f / aspect, 0, 0, 0, 0, f, 0, 0, 0, 0, (far + near) / d, -1, 0, 0, 2 * far * near / d, 0]);
+}
+function lookAt(eye, target) {
+  const z = norm(sub(eye, target)), x = norm(cross([0, 1, 0], z)), y = cross(z, x);
+  return new Float32Array([x[0], y[0], z[0], 0, x[1], y[1], z[1], 0, x[2], y[2], z[2], 0,
+                           -dot(x, eye), -dot(y, eye), -dot(z, eye), 1]);
+}
+function multiply(a, b) {
+  const out = new Float32Array(16);
+  for (let i = 0; i < 4; i += 1) for (let j = 0; j < 4; j += 1) {
+    let sum = 0;
+    for (let k = 0; k < 4; k += 1) sum += a[k * 4 + j] * b[i * 4 + k];
+    out[i * 4 + j] = sum;
+  }
+  return out;
+}
+
+// ---------- камера ----------
+const VIEWS = {
+  overview: { azimuth: -0.95, elevation: 0.28, radius: 1.0, target: [0, 0.0, 0.24] },
+  // анфас ближче за екран (0.55 м): інакше дивимось крізь скло монітора і все синіє
+  front: { azimuth: 0.0, elevation: 0.04, radius: 0.42, target: [0, 0.0, 0.0] },
+  // не строго вздовж екрана: інакше його площина вироджується в лінію
+  side: { azimuth: -1.2, elevation: 0.14, radius: 0.95, target: [0, 0.03, 0.25] },
+};
+const view = JSON.parse(JSON.stringify(VIEWS.overview));
+let viewDirty = true;
+const eyePosition = () => [
+  view.target[0] + view.radius * Math.cos(view.elevation) * Math.sin(view.azimuth),
+  view.target[1] + view.radius * Math.sin(view.elevation),
+  view.target[2] + view.radius * Math.cos(view.elevation) * Math.cos(view.azimuth)];
+
+// ---------- шейдери ----------
+function program(vs, fs) {
+  const compile = (type, source) => {
+    const shader = gl.createShader(type);
+    gl.shaderSource(shader, source);
+    gl.compileShader(shader);
+    if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(shader));
+    return shader;
+  };
+  const prog = gl.createProgram();
+  gl.attachShader(prog, compile(gl.VERTEX_SHADER, vs));
+  gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, fs));
+  gl.linkProgram(prog);
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog));
+  return prog;
+}
+
+const TEX_W = 1024;
+// Гаусіана -> еліпс на екрані (EWA-сплатинг): коваріацію у світі проєктуємо якобіаном перспективи.
+// Перед цим її повертаємо змішаною матрицею суглобів - так само, як модель повертає гаусіани в HRAvatar.
+const SPLAT_VS = `#version 300 es
+precision highp float; precision highp int;
+uniform highp sampler2D t0, t1, t2, t3, t4, t5, t6, t7;
+uniform vec4 uJoint[18];
+uniform mat4 uView, uProj;
+uniform vec2 uFocal, uViewport;
+uniform vec3 uEye, uColourEye;
+uniform highp sampler2D tExpr;
+uniform float uExpr[16];
+uniform int uExprCount, uExprRows;
+in vec2 aCorner; in float aIndex;
+out vec4 vColour; out vec2 vPos;
+void main() {
+  int i = int(aIndex + 0.5);
+  ivec2 tc = ivec2(i % ${TEX_W}, i / ${TEX_W});
+  vec4 a = texelFetch(t0, tc, 0), b = texelFetch(t1, tc, 0), c = texelFetch(t2, tc, 0), d = texelFetch(t3, tc, 0);
+  vec3 base = texelFetch(t4, tc, 0).rgb;
+  float w[6]; w[0] = d.x; w[1] = d.y; w[2] = d.z; w[3] = d.w; w[4] = c.z; w[5] = c.w;
+  vec4 r0 = vec4(0.0), r1 = vec4(0.0), r2 = vec4(0.0); float tw = 0.0;
+  for (int j = 0; j < 6; j++) { r0 += w[j] * uJoint[j * 3]; r1 += w[j] * uJoint[j * 3 + 1];
+                                r2 += w[j] * uJoint[j * 3 + 2]; tw += w[j]; }
+  float inv = 1.0 / max(tw, 1e-4); r0 *= inv; r1 *= inv; r2 *= inv;
+  // міміка: зсув у позі спокою, до скінінгу - так само, як у моделі
+  vec3 p = a.xyz;
+  for (int c = 0; c < 16; c++) {
+    if (c >= uExprCount) break;
+    p += uExpr[c] * texelFetch(tExpr, ivec2(i % ${TEX_W}, c * uExprRows + i / ${TEX_W}), 0).xyz;
+  }
+  vec4 h = vec4(p, 1.0);
+  vec3 world = vec3(dot(r0, h), dot(r1, h), dot(r2, h));
+  mat3 M = transpose(mat3(r0.xyz, r1.xyz, r2.xyz));
+  // колір від ракурсу: як ця ділянка голови зараз розвернута до камери
+  // напрямок - від «камери кольору»: та сама сторона, але на навчальній відстані (див. export_scene)
+  vec3 dl = normalize(transpose(M) * normalize(world - uColourEye));
+  vec3 view = vec3(dot(texelFetch(t5, tc, 0).xyz, dl), dot(texelFetch(t6, tc, 0).xyz, dl),
+                   dot(texelFetch(t7, tc, 0).xyz, dl));
+  vec3 z = base + 1.5 * tanh(view / 1.5);  // та сама м'яка межа, що й при дистиляції (VIEW_LIMIT)
+  vec3 col = 1.0 / (1.0 + exp(-z));
+  mat3 S = mat3(b.x, b.y, b.z, b.y, b.w, c.x, b.z, c.x, c.y);
+  mat3 Sw = M * S * transpose(M);
+  vec4 cam = uView * vec4(world, 1.0);
+  float depth = -cam.z;
+  if (depth < 0.03) { gl_Position = vec4(0.0, 0.0, 2.0, 1.0); return; }
+  vec4 clip = uProj * cam;
+  vec2 ndc = clip.xy / clip.w;
+  if (abs(ndc.x) > 1.3 || abs(ndc.y) > 1.3) { gl_Position = vec4(0.0, 0.0, 2.0, 1.0); return; }
+  mat3 J = mat3(uFocal.x / depth, 0.0, 0.0,
+                0.0, uFocal.y / depth, 0.0,
+                uFocal.x * cam.x / (depth * depth), uFocal.y * cam.y / (depth * depth), 0.0);
+  mat3 T = J * mat3(uView);
+  mat3 cov = T * Sw * transpose(T);
+  float A = cov[0][0] + 0.3, B = cov[0][1], C = cov[1][1] + 0.3;
+  float mid = 0.5 * (A + C), rad = length(vec2(0.5 * (A - C), B));
+  float l1 = mid + rad, l2 = max(mid - rad, 0.1);
+  vec2 e1 = abs(B) < 1e-7 ? (A >= C ? vec2(1.0, 0.0) : vec2(0.0, 1.0)) : normalize(vec2(B, l1 - A));
+  vec2 e2 = vec2(-e1.y, e1.x);
+  vec2 offset = aCorner.x * min(3.0 * sqrt(l1), 800.0) * e1 + aCorner.y * min(3.0 * sqrt(l2), 800.0) * e2;
+  gl_Position = vec4(ndc + offset * 2.0 / uViewport, 0.0, 1.0);
+  vPos = aCorner * 3.0;
+  vColour = vec4(col, a.w);
+}`;
+const SPLAT_FS = `#version 300 es
+precision highp float;
+in vec4 vColour; in vec2 vPos; out vec4 frag;
+void main() {
+  float r2 = dot(vPos, vPos);
+  if (r2 > 9.0) discard;
+  float alpha = min(0.99, vColour.a * exp(-0.5 * r2));
+  if (alpha < 0.004) discard;
+  frag = vec4(vColour.rgb * alpha, alpha);
+}`;
+const LINE_VS = `#version 300 es
+in vec3 aPos; in vec4 aColour; uniform mat4 uViewProj; uniform float uPointSize; out vec4 vColour;
+void main() { gl_Position = uViewProj * vec4(aPos, 1.0); gl_PointSize = uPointSize; vColour = aColour; }`;
+// gl_PointSize у фрагментному шейдері не читається, тому розмір приходить тим самим uniform
+const LINE_FS = `#version 300 es
+precision highp float;
+in vec4 vColour; uniform float uPointSize; out vec4 frag;
+void main() {
+  vec2 d = gl_PointCoord * 2.0 - 1.0;
+  if (uPointSize > 1.5 && dot(d, d) > 1.0) discard;
+  frag = vColour;
+}`;
+
+let splatProgram, lineProgram, splatVao, indexBuffer, lineVao, lineBuffer;
+let exprCount = 0, exprRows = 0;
+let rest, weights, order, depthKeys, bucketCount;
+
+function dataTexture(unit, data) {
+  const texture = gl.createTexture();
+  gl.activeTexture(gl.TEXTURE0 + unit);
+  gl.bindTexture(gl.TEXTURE_2D, texture);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, TEX_W, data.length / 4 / TEX_W, 0, gl.RGBA, gl.FLOAT, data);
+  return texture;
+}
+
+function setup(buffer, expr) {
+  splatProgram = program(SPLAT_VS, SPLAT_FS);
+  lineProgram = program(LINE_VS, LINE_FS);
+  const N = scene['точок'];
+  count = N;
+  let at = 0;
+  const take = (Type, length) => { const view = new Type(buffer, at, length); at += length * Type.BYTES_PER_ELEMENT; return view; };
+  const centres = take(Float32Array, N * 3), scales = take(Float32Array, N * 3);
+  const quats = take(Float32Array, N * 4);
+  let base, slope, opac, w8;
+  if ((scene['формат'] || 2) >= 3) {
+    base = take(Float32Array, N * 3);   // логіти кольору
+    slope = take(Float32Array, N * 9);  // W рядками
+    opac = take(Uint8Array, N);
+    w8 = take(Uint8Array, N * 6);
+  } else {
+    opac = take(Uint8Array, N);
+    const colours = take(Uint8Array, N * 3);
+    w8 = take(Uint8Array, N * 6);
+    base = new Float32Array(N * 3);
+    for (let i = 0; i < N * 3; i += 1) {
+      const c = Math.min(0.98, Math.max(0.02, colours[i] / 255));
+      base[i] = Math.log(c / (1 - c));
+    }
+    slope = new Float32Array(N * 9);
+  }
+  // Коваріацію в спокої рахуємо один раз тут: R S S^T R^T. У шейдері лишається лише поворот суглобами.
+  const rows = Math.ceil(N / TEX_W), size = rows * TEX_W * 4;
+  const T0 = new Float32Array(size), T1 = new Float32Array(size), T2 = new Float32Array(size);
+  const T3 = new Float32Array(size), T4 = new Float32Array(size);
+  const T5 = new Float32Array(size), T6 = new Float32Array(size), T7 = new Float32Array(size);
+  rest = centres;
+  weights = new Float32Array(N * 6);
+  for (let i = 0; i < N; i += 1) {
+    const [w, x, y, z] = [quats[i * 4], quats[i * 4 + 1], quats[i * 4 + 2], quats[i * 4 + 3]];
+    const R = [1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y),
+               2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x),
+               2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)];
+    const s = [scales[i * 3], scales[i * 3 + 1], scales[i * 3 + 2]];
+    const M = [R[0] * s[0], R[1] * s[1], R[2] * s[2], R[3] * s[0], R[4] * s[1], R[5] * s[2],
+               R[6] * s[0], R[7] * s[1], R[8] * s[2]];
+    const c00 = M[0] * M[0] + M[1] * M[1] + M[2] * M[2], c01 = M[0] * M[3] + M[1] * M[4] + M[2] * M[5];
+    const c02 = M[0] * M[6] + M[1] * M[7] + M[2] * M[8], c11 = M[3] * M[3] + M[4] * M[4] + M[5] * M[5];
+    const c12 = M[3] * M[6] + M[4] * M[7] + M[5] * M[8], c22 = M[6] * M[6] + M[7] * M[7] + M[8] * M[8];
+    let total = 0;
+    for (let j = 0; j < 6; j += 1) total += w8[i * 6 + j];
+    for (let j = 0; j < 6; j += 1) weights[i * 6 + j] = total ? w8[i * 6 + j] / total : (j === 0 ? 1 : 0);
+    T0.set([centres[i * 3], centres[i * 3 + 1], centres[i * 3 + 2], opac[i] / 255], i * 4);
+    T1.set([c00, c01, c02, c11], i * 4);
+    T2.set([c12, c22, weights[i * 6 + 4], weights[i * 6 + 5]], i * 4);
+    T3.set([weights[i * 6], weights[i * 6 + 1], weights[i * 6 + 2], weights[i * 6 + 3]], i * 4);
+    T4.set([base[i * 3], base[i * 3 + 1], base[i * 3 + 2], 0], i * 4);
+    T5.set([slope[i * 9], slope[i * 9 + 1], slope[i * 9 + 2], 0], i * 4);
+    T6.set([slope[i * 9 + 3], slope[i * 9 + 4], slope[i * 9 + 5], 0], i * 4);
+    T7.set([slope[i * 9 + 6], slope[i * 9 + 7], slope[i * 9 + 8], 0], i * 4);
+  }
+  gl.useProgram(splatProgram);
+  [T0, T1, T2, T3, T4, T5, T6, T7].forEach((data, unit) => {
+    dataTexture(unit, data);
+    gl.uniform1i(gl.getUniformLocation(splatProgram, 't' + unit), unit);
+  });
+
+  // форми обличчя (формат 4): Uint16 = половинна точність, вантажимо як є
+  const mimic = scene['міміка'];
+  exprCount = expr && mimic ? mimic['компонент'] : 0;
+  exprRows = Math.ceil(N / TEX_W);
+  gl.activeTexture(gl.TEXTURE8);
+  const exprTexture = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, exprTexture);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+  if (exprCount) {
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, TEX_W, exprRows * exprCount, 0, gl.RGBA, gl.HALF_FLOAT,
+                  new Uint16Array(expr));
+  } else {
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, 1, 1, 0, gl.RGBA, gl.HALF_FLOAT, new Uint16Array(4));
+  }
+  gl.uniform1i(gl.getUniformLocation(splatProgram, 'tExpr'), 8);
+  gl.uniform1i(gl.getUniformLocation(splatProgram, 'uExprCount'), exprCount);
+  gl.uniform1i(gl.getUniformLocation(splatProgram, 'uExprRows'), exprRows);
+
+  splatVao = gl.createVertexArray();
+  gl.bindVertexArray(splatVao);
+  const corner = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, corner);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, 1, 1, -1, 1]), gl.STATIC_DRAW);
+  const cornerLoc = gl.getAttribLocation(splatProgram, 'aCorner');
+  gl.enableVertexAttribArray(cornerLoc);
+  gl.vertexAttribPointer(cornerLoc, 2, gl.FLOAT, false, 0, 0);
+  indexBuffer = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, indexBuffer);
+  gl.bufferData(gl.ARRAY_BUFFER, N * 4, gl.DYNAMIC_DRAW);
+  const indexLoc = gl.getAttribLocation(splatProgram, 'aIndex');
+  gl.enableVertexAttribArray(indexLoc);
+  gl.vertexAttribPointer(indexLoc, 1, gl.FLOAT, false, 0, 0);
+  gl.vertexAttribDivisor(indexLoc, 1);
+  gl.bindVertexArray(null);
+
+  order = new Float32Array(N);
+  depthKeys = new Uint16Array(N);
+  bucketCount = new Uint32Array(65536);
+
+  lineVao = gl.createVertexArray();
+  gl.bindVertexArray(lineVao);
+  lineBuffer = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, lineBuffer);
+  const posLoc = gl.getAttribLocation(lineProgram, 'aPos'), colLoc = gl.getAttribLocation(lineProgram, 'aColour');
+  gl.enableVertexAttribArray(posLoc);
+  gl.vertexAttribPointer(posLoc, 3, gl.FLOAT, false, 28, 0);
+  gl.enableVertexAttribArray(colLoc);
+  gl.vertexAttribPointer(colLoc, 4, gl.FLOAT, false, 28, 12);
+  gl.bindVertexArray(null);
+}
+
+// ---------- сортування від дальніх до ближніх ----------
+// Глибина центру після скінінгу: depth = p · (Σ w_j D_j) + Σ w_j e_j, де D_j, e_j - рядок глибини камери,
+// помножений на матрицю суглоба. Так на гаусіану ~30 операцій, і 70 тисяч сортуються за кілька мс.
+let sortedFrame = -1;
+function sortSplats(viewMatrix, joints) {
+  const D = new Float32Array(18), E = new Float32Array(6);
+  const vz = [viewMatrix[2], viewMatrix[6], viewMatrix[10]], vt = viewMatrix[14];
+  for (let j = 0; j < 6; j += 1) {
+    const m = joints.subarray(j * 12, j * 12 + 12);  // 3 рядки по 4
+    for (let k = 0; k < 3; k += 1) D[j * 3 + k] = vz[0] * m[k] + vz[1] * m[4 + k] + vz[2] * m[8 + k];
+    E[j] = vz[0] * m[3] + vz[1] * m[7] + vz[2] * m[11] + vt;
+  }
+  const N = count, depth = new Float32Array(N);
+  let lo = Infinity, hi = -Infinity;
+  for (let i = 0; i < N; i += 1) {
+    const x = rest[i * 3], y = rest[i * 3 + 1], z = rest[i * 3 + 2];
+    let value = 0;
+    for (let j = 0; j < 6; j += 1) {
+      const w = weights[i * 6 + j];
+      if (w === 0) continue;
+      value += w * (x * D[j * 3] + y * D[j * 3 + 1] + z * D[j * 3 + 2] + E[j]);
+    }
+    depth[i] = value;  // view-space z: чим менше (від'ємніше), тим далі
+    if (value < lo) lo = value;
+    if (value > hi) hi = value;
+  }
+  const range = hi - lo || 1;
+  bucketCount.fill(0);
+  for (let i = 0; i < N; i += 1) {
+    const key = Math.min(65535, Math.floor(((depth[i] - lo) / range) * 65535));
+    depthKeys[i] = key;
+    bucketCount[key] += 1;
+  }
+  for (let k = 1; k < 65536; k += 1) bucketCount[k] += bucketCount[k - 1];
+  for (let i = N - 1; i >= 0; i -= 1) order[--bucketCount[depthKeys[i]]] = i;  // далекі (малі z) першими
+  gl.bindBuffer(gl.ARRAY_BUFFER, indexBuffer);
+  gl.bufferSubData(gl.ARRAY_BUFFER, 0, order);
+}
+
+// ---------- геометрія сцени ----------
+// Поза екрана: центр і дві осі. Старі сцени - площина z = відстань прямо перед головою.
+function screenPose() {
+  const screen = scene['екран'];
+  if (screen['центр']) return { centre: screen['центр'], right: screen['праворуч'], up: screen['вгору'] };
+  return { centre: [0, 0, screen['відстань']], right: [1, 0, 0], up: [0, 1, 0] };
+}
+const onScreen = (u, v) => {  // точка екрана за координатами в його площині (метри від центру)
+  const { centre, right, up } = screenPose();
+  return [0, 1, 2].map((k) => centre[k] + right[k] * u + up[k] * v);
+};
+function floorLevel() {
+  // стіл - під головою й під нижнім краєм екрана, що б нижче не опинилось
+  const { висота: h } = scene['екран'];
+  const bottom = Math.min(onScreen(-0.3, -h / 2)[1], onScreen(0.3, -h / 2)[1]);
+  return Math.min(-0.3, bottom - 0.12);
+}
+function screenGeometry() {
+  const { ширина: w, висота: h } = scene['екран'];
+  const edge = [0.42, 0.56, 0.85, 1], faint = [0.16, 0.21, 0.32, 1];
+  const lines = [];
+  const push = (a, b, colour) => lines.push(...a, ...colour, ...b, ...colour);
+  const corners = [onScreen(-w / 2, h / 2), onScreen(w / 2, h / 2), onScreen(w / 2, -h / 2), onScreen(-w / 2, -h / 2)];
+  for (let i = 0; i < 4; i += 1) push(corners[i], corners[(i + 1) % 4], edge);
+  for (let part = 1; part < 4; part += 1) {
+    const v = h / 2 - part * h / 4;
+    push(onScreen(-w / 2 + 0.02, v), onScreen(w / 2 - 0.02, v), faint);
+  }
+  const foot = onScreen(0, -h / 2);
+  push(foot, [foot[0], floorLevel(), foot[2]], edge);  // підставка - прямовисно до столу
+  return lines;
+}
+function floorGeometry() {
+  const y = floorLevel(), faint = [0.13, 0.17, 0.27, 1], lines = [];
+  const { centre } = screenPose();
+  const far = Math.max(0.7, centre[2] + 0.15);
+  for (let i = -5; i <= 5; i += 1) {
+    const t = i * 0.09;
+    lines.push(t, y, -0.25, ...faint, t, y, far, ...faint);
+    lines.push(-0.45, y, t + 0.22, ...faint, 0.45, y, t + 0.22, ...faint);
+  }
+  return lines;
+}
+function glassGeometry() {
+  const { ширина: w, висота: h } = scene['екран'];
+  const c = [onScreen(-w / 2, h / 2), onScreen(w / 2, h / 2), onScreen(w / 2, -h / 2), onScreen(-w / 2, -h / 2)];
+  return [0, 1, 2, 0, 2, 3].flatMap((i) => [...c[i], 0.16, 0.30, 0.52, 0.32]);
+}
+// Точка влучання: нові сцени дають 3D-точку, старі - (x, y) у площині z = відстань.
+function hitPoint(index) {
+  const hit = scene['влучання'][index];
+  return hit.length === 3 ? hit : [hit[0], hit[1], scene['екран']['відстань']];
+}
+function raySegments(index) {
+  const eyes = scene['очі'][index], look = scene['погляд'][index];
+  const inside = scene['в екран'][index];
+  const target = hitPoint(index);
+  const segments = [];
+  for (let side = 0; side < 2; side += 1) {
+    const origin = [eyes[side * 3], eyes[side * 3 + 1], eyes[side * 3 + 2]];
+    // обидва промені - в одну точку погляду; повз екран - та сама довжина вздовж напрямку
+    const reach = Math.hypot(target[0] - origin[0], target[1] - origin[1], target[2] - origin[2]);
+    const end = inside ? target : [origin[0] + look[0] * reach, origin[1] + look[1] * reach, origin[2] + look[2] * reach];
+    segments.push({ origin, end });
+  }
+  return { segments, colour: inside ? [0.45, 1.0, 0.62] : [1.0, 0.42, 0.42] };
+}
+function beamGeometry(index) {
+  const { segments, colour } = raySegments(index), dots = [];
+  for (const { origin, end } of segments) for (let step = 0; step <= 48; step += 1) {
+    const t = step / 48;
+    dots.push(origin[0] + (end[0] - origin[0]) * t, origin[1] + (end[1] - origin[1]) * t,
+              origin[2] + (end[2] - origin[2]) * t, ...colour, 0.16 * (1 - 0.45 * t));
+  }
+  return dots;
+}
+function lineRays(index) {
+  const { segments, colour } = raySegments(index), lines = [];
+  for (const { origin, end } of segments) lines.push(...origin, ...colour, 1, ...end, ...colour, 0.5);
+  return lines;
+}
+function trailGeometry(index) {
+  const out = [], start = Math.max(0, index - 60);
+  const { centre, right, up } = screenPose();
+  const normal = [right[1] * up[2] - right[2] * up[1], right[2] * up[0] - right[0] * up[2], right[0] * up[1] - right[1] * up[0]];
+  for (let i = start; i <= index; i += 1) {
+    const hit = hitPoint(i), age = (i - start + 1) / (index - start + 1), inside = scene['в екран'][i];
+    // трохи перед склом, щоб слід не тонув у ньому
+    out.push(hit[0] - normal[0] * 0.002, hit[1] - normal[1] * 0.002, hit[2] - normal[2] * 0.002,
+             inside ? 0.52 : 0.97, inside ? 0.94 : 0.44, inside ? 0.67 : 0.44, 0.15 + 0.75 * age);
+  }
+  return out;
+}
+function drawLines(data, mode, pointSize, viewProj) {
+  if (!data.length) return;
+  gl.useProgram(lineProgram);
+  gl.uniformMatrix4fv(gl.getUniformLocation(lineProgram, 'uViewProj'), false, viewProj);
+  gl.uniform1f(gl.getUniformLocation(lineProgram, 'uPointSize'), pointSize);
+  gl.bindVertexArray(lineVao);
+  gl.bindBuffer(gl.ARRAY_BUFFER, lineBuffer);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(data), gl.DYNAMIC_DRAW);
+  gl.drawArrays(mode, 0, data.length / 7);
+  gl.bindVertexArray(null);
+}
+
+// ---------- кадр ----------
+let lastSortKey = '';
+function render() {
+  const dpr = Math.min(devicePixelRatio, 2);
+  const width = Math.round(canvas.clientWidth * dpr), height = Math.round(canvas.clientHeight * dpr);
+  if (canvas.width !== width || canvas.height !== height) { canvas.width = width; canvas.height = height; viewDirty = true; }
+  gl.viewport(0, 0, width, height);
+  gl.clearColor(0.02, 0.03, 0.06, 1);
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+  const aspect = width / Math.max(height, 1);
+  // вузька панель: ширшимо кут огляду, а не відсуваємо камеру - інакше «анфас» опиняється за склом екрана
+  const fit = aspect < 1.25 ? 1.25 / Math.max(aspect, 0.4) : 1;
+  const fov = 2 * Math.atan(Math.tan(0.4) * Math.min(fit, 2.2));
+  const projection = perspective(fov, aspect, 0.02, 30);
+  const eye = eyePosition();
+  const viewMatrix = lookAt(eye, view.target);
+  const viewProj = multiply(projection, viewMatrix);
+  const joints = new Float32Array(anim.buffer, frame * 72 * 4, 72);
+
+  const key = frame + '|' + eye.map((v) => v.toFixed(4)).join(',');
+  if (key !== lastSortKey) { sortSplats(viewMatrix, joints); lastSortKey = key; }
+
+  // що далі за голову, малюємо до неї, що ближче - після: сплати не пишуть глибину
+  const headDepth = -(viewMatrix[14]);
+  const sc = screenPose().centre;
+  const screenDepth = -(viewMatrix[2] * sc[0] + viewMatrix[6] * sc[1] + viewMatrix[10] * sc[2] + viewMatrix[14]);
+  const screenBehind = screenDepth > headDepth;
+  gl.enable(gl.DEPTH_TEST);
+  drawLines(floorGeometry(), gl.LINES, 1, viewProj);
+  const drawScreen = () => {
+    if (!show.screen) return;
+    gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA); gl.depthMask(false);
+    drawLines(glassGeometry(), gl.TRIANGLES, 1, viewProj);
+    gl.depthMask(true); gl.disable(gl.BLEND);
+    drawLines(screenGeometry(), gl.LINES, 1, viewProj);
+  };
+  if (screenBehind) drawScreen();
+
+  // гаусіани: від дальніх до ближніх, премультиплікований альфа
+  gl.disable(gl.DEPTH_TEST);
+  gl.enable(gl.BLEND);
+  gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+  gl.useProgram(splatProgram);
+  gl.uniformMatrix4fv(gl.getUniformLocation(splatProgram, 'uView'), false, viewMatrix);
+  gl.uniformMatrix4fv(gl.getUniformLocation(splatProgram, 'uProj'), false, projection);
+  const focal = (height / 2) / Math.tan(fov / 2);
+  gl.uniform2f(gl.getUniformLocation(splatProgram, 'uFocal'), focal, focal);
+  gl.uniform2f(gl.getUniformLocation(splatProgram, 'uViewport'), width, height);
+  gl.uniform3f(gl.getUniformLocation(splatProgram, 'uEye'), eye[0], eye[1], eye[2]);
+  const reach = scene['відстань камери'] || Math.hypot(...eye);
+  const away = Math.hypot(...eye) || 1;
+  gl.uniform3f(gl.getUniformLocation(splatProgram, 'uColourEye'),
+               eye[0] / away * reach, eye[1] / away * reach, eye[2] / away * reach);
+  if (exprCount) {
+    const weightsOfFrame = new Float32Array(16);
+    weightsOfFrame.set(scene['міміка']['коефіцієнти'][frame].slice(0, 16));
+    gl.uniform1fv(gl.getUniformLocation(splatProgram, 'uExpr'), weightsOfFrame);
+  }
+  const padded = new Float32Array(72);
+  padded.set(joints);
+  gl.uniform4fv(gl.getUniformLocation(splatProgram, 'uJoint'), padded);
+  gl.bindVertexArray(splatVao);
+  gl.drawArraysInstanced(gl.TRIANGLE_FAN, 0, 4, count);
+  gl.bindVertexArray(null);
+  gl.disable(gl.BLEND);
+
+  gl.enable(gl.DEPTH_TEST);
+  if (!screenBehind) drawScreen();
+  gl.enable(gl.BLEND); gl.depthMask(false);
+  if (show.trail) { gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA); drawLines(trailGeometry(frame), gl.POINTS, 7 * dpr, viewProj); }
+  if (show.rays) {
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
+    drawLines(beamGeometry(frame), gl.POINTS, 12 * dpr, viewProj);
+    const { segments, colour } = raySegments(frame);
+    const p = segments[0].end.map((v, axis) => (v + segments[1].end[axis]) / 2);
+    for (const [size, alpha] of [[26, 0.5], [40, 0.32], [9, 0.95]]) {
+      drawLines([p[0], p[1], p[2] + 0.003, ...colour, alpha], gl.POINTS, size * dpr, viewProj);
+    }
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    drawLines(lineRays(frame), gl.LINES, 1, viewProj);
+  }
+  gl.depthMask(true);
+  gl.disable(gl.BLEND);
+}
+
+// ---------- час ----------
+const fps = () => scene['кадрів на секунду'] || 10;
+const clamp = (value) => Math.max(0, Math.min(scene['кадрів'] - 1, value));
+function currentFrame() {
+  if (useVideo) return clamp(Math.floor(video.currentTime * fps() + 0.001));
+  if (!playing) return frame;
+  return clamp(Math.floor(((performance.now() - clockStart) / 1000) * fps()) % scene['кадрів']);
+}
+function seek(index) {
+  frame = clamp(index);
+  if (useVideo) video.currentTime = (frame + 0.5) / fps();
+  else clockStart = performance.now() - (frame / fps()) * 1000;
+  syncHud();
+}
+const fmt = (seconds) => `${String(Math.floor(seconds / 60)).padStart(2, '0')}:${String(Math.floor(seconds % 60)).padStart(2, '0')}`;
+// Репліка, що звучала в цю мить: остання, що почалась не пізніше зараз, і не старша за 6 с
+// (тривалості реплік у базі немає - лише початок, тож показуємо до наступної, але не довше).
+function currentLine(moment) {
+  const lines = timeline['репліки'];
+  let low = 0, high = lines.length - 1, found = -1;
+  while (low <= high) {
+    const mid = (low + high) >> 1;
+    if (lines[mid].t <= moment) { found = mid; low = mid + 1; } else high = mid - 1;
+  }
+  if (found < 0) return null;
+  const line = lines[found], next = lines[found + 1];
+  const until = Math.min(line.t + 6, next ? next.t : Infinity);
+  return moment <= until ? line : null;
+}
+
+function syncTimeline() {
+  if (!timeline) return;
+  const moment = timeline['час'][frame];
+  const line = currentLine(moment);
+  const subs = document.getElementById('subs');
+  subs.hidden = !line;
+  if (line) subs.innerHTML = `<b>${escapeHtml(line['хто'])}:</b> ${escapeHtml(line['текст'])}`;
+  const emotion = timeline['емоції'][frame];
+  const mood = document.getElementById('mood');
+  mood.hidden = !emotion;
+  if (emotion) mood.innerHTML = `<i style="background:${EMOTION_COLORS[emotion] || '#64748b'}"></i>${escapeHtml(emotion)}`;
+}
+
+function escapeHtml(text) {
+  return String(text).replace(/[&<>"]/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[ch]));
+}
+
+function paintBands(element, values, colourOf) {
+  const stops = values.map((value, i) => {
+    const colour = colourOf(value);
+    return `${colour} ${(100 * i / values.length).toFixed(3)}%, ${colour} ${(100 * (i + 1) / values.length).toFixed(3)}%`;
+  }).join(', ');
+  element.style.background = `linear-gradient(to right, ${stops})`;
+}
+
+function syncHud() {
+  document.getElementById('time').textContent = `${fmt(frame / fps())} / ${fmt(scene['кадрів'] / fps())}`;
+  document.getElementById('scrub').value = frame;
+  const inside = scene['в екран'][frame], zone = document.getElementById('zone');
+  zone.textContent = inside ? 'дивиться в екран' : 'дивиться повз екран';
+  zone.style.color = inside ? 'var(--ok)' : 'var(--danger)';
+  syncTimeline();
+}
+function tick() {
+  if (scene) {
+    const next = currentFrame();
+    if (next !== frame) { frame = next; syncHud(); }
+    render();
+  }
+  requestAnimationFrame(tick);
+}
+function setPlaying(value) {
+  playing = value;
+  const button = document.getElementById('play');
+  button.textContent = playing ? 'Пауза' : 'Грати';
+  button.className = playing ? 'fi-btn primary' : 'fi-btn';
+  if (useVideo) { if (playing) video.play().catch(() => {}); else video.pause(); }
+  else if (playing) clockStart = performance.now() - (frame / fps()) * 1000;
+}
+
+if (window.parent !== window) {
+  document.getElementById('help').textContent = 'тягніть мишею · Ctrl + колесо - масштаб · пробіл - пауза';
+}
+
+// Перехід до моменту з хронології звіту (абсолютний час, секунди епохи): найближчий кадр сцени
+window.seekToTime = (epoch) => {
+  if (!scene) return;
+  let index = 0;
+  if (timeline && timeline['час']) {
+    let best = Infinity;
+    timeline['час'].forEach((moment, i) => { const gap = Math.abs(moment - epoch); if (gap < best) { best = gap; index = i; } });
+  }
+  seek(index);
+  setPlaying(true);
+};
+
+// ---------- керування ----------
+let drag = null;
+canvas.addEventListener('pointerdown', (event) => {
+  drag = { x: event.clientX, y: event.clientY };
+  canvas.classList.add('dragging');
+  canvas.setPointerCapture(event.pointerId);
+});
+canvas.addEventListener('pointermove', (event) => {
+  if (!drag) return;
+  view.azimuth -= (event.clientX - drag.x) * 0.006;
+  view.elevation = Math.max(-1.2, Math.min(1.2, view.elevation + (event.clientY - drag.y) * 0.005));
+  drag = { x: event.clientX, y: event.clientY };
+});
+const stopDrag = () => { drag = null; canvas.classList.remove('dragging'); };
+canvas.addEventListener('pointerup', stopDrag);
+canvas.addEventListener('pointercancel', stopDrag);
+// У звіті сцена вбудована в сторінку: звичайне колесо гортає сторінку, масштаб - Ctrl + колесо
+// (інакше сторінка «застрягає» на 3D). Окремо відкритий переглядач масштабує просто колесом.
+const embedded = window.parent !== window;
+canvas.addEventListener('wheel', (event) => {
+  if (embedded && !event.ctrlKey) return;
+  event.preventDefault();
+  view.radius = Math.max(0.25, Math.min(4, view.radius * (1 + Math.sign(event.deltaY) * 0.1)));
+}, { passive: false });
+document.getElementById('play').onclick = () => setPlaying(!playing);
+document.getElementById('scrub').oninput = (event) => { setPlaying(false); seek(Number(event.target.value)); };
+const goTo = (name) => Object.assign(view, JSON.parse(JSON.stringify(VIEWS[name])));
+document.getElementById('reset').onclick = () => goTo('overview');
+document.getElementById('front').onclick = () => goTo('front');
+document.getElementById('side').onclick = () => goTo('side');
+for (const button of document.querySelectorAll('[data-toggle]')) {
+  const key = button.dataset.toggle;
+  const paint = () => { button.className = show[key] ? 'fi-btn primary' : 'fi-btn'; };
+  paint();
+  button.onclick = () => { show[key] = !show[key]; paint(); };
+}
+window.addEventListener('keydown', (event) => {
+  if (!scene) return;
+  if (event.code === 'Space') { event.preventDefault(); setPlaying(!playing); }
+  if (event.code === 'ArrowRight' || event.code === 'ArrowLeft') {
+    event.preventDefault();
+    setPlaying(false);
+    seek(frame + (event.code === 'ArrowRight' ? 1 : -1));
+  }
+});
+
+// ---------- завантаження ----------
+(async () => {
+  if (!gl) return;
+  try {
+    const base = `/scene/${encodeURIComponent(subject)}/`;
+    const meta = await fetch(base + 'scene.json').then((r) => { if (!r.ok) throw new Error('scene.json: ' + r.status); return r.json(); });
+    if ((meta['формат'] || 1) < 2) throw new Error('сцена старого формату - її треба перебудувати');
+    const [splats, animBuffer, exprBuffer] = await Promise.all([
+      fetch(base + 'splats.bin').then((r) => r.arrayBuffer()),
+      fetch(base + 'anim.bin').then((r) => r.arrayBuffer()),
+      (meta['формат'] || 2) >= 4 ? fetch(base + 'expr.bin').then((r) => (r.ok ? r.arrayBuffer() : null))
+        : Promise.resolve(null),
+    ]);
+    scene = meta;
+    anim = new Float32Array(animBuffer);
+    setup(splats, exprBuffer);
+    document.getElementById('scrub').max = scene['кадрів'] - 1;
+    document.getElementById('stat').textContent =
+      `в екран ${scene['дивився в екран, %']}% часу · відводив погляд ${scene['відводив погляд, разів']} разів`
+      + ` · ${(scene['точок'] / 1000).toFixed(0)} тис. гаусіан`;
+    paintBands(document.getElementById('bands'), scene['в екран'], (inside) => (inside ? '#2f9e68' : '#b4474f'));
+    // Репліки й емоції - окремим запитом: сцена має відкритись одразу, навіть якщо цього немає
+    fetch('/api/timeline/' + encodeURIComponent(subject)).then((r) => r.json()).then((data) => {
+      if (!data || data.error || !data['час'] || data['час'].length !== scene['кадрів']) {
+        document.getElementById('moodBands').hidden = true;
+        return;
+      }
+      timeline = data;
+      paintBands(document.getElementById('moodBands'), data['емоції'],
+                 (emotion) => EMOTION_COLORS[emotion] || '#1f2937');
+      const said = data['репліки'].length;
+      if (said) {
+        document.getElementById('stat').textContent += ` · ${said} реплік`
+          + (data['репліки наближено'] ? ' (час наближений)' : '');
+      }
+      syncTimeline();
+    }).catch(() => { document.getElementById('moodBands').hidden = true; });
+
+    // відео - головний годинник; якщо його немає, сцена грає за власним часом
+    if (scene['відео']) {
+      video.src = base + 'video.mp4';
+      await new Promise((resolve) => {
+        video.addEventListener('loadeddata', () => { useVideo = true; resolve(); }, { once: true });
+        video.addEventListener('error', resolve, { once: true });
+        setTimeout(resolve, 4000);
+      });
+    }
+    if (!useVideo) document.querySelector('.video-pane').hidden = true;
+    clockStart = performance.now();
+    setPlaying(true);
+    syncHud();
+    requestAnimationFrame(tick);
+  } catch (error) {
+    fail('Сцену не завантажено: ' + error.message);
+  }
+})();
+</script>
+</body>
+</html>

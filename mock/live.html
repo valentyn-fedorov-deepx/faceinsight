@@ -1,0 +1,252 @@
+<!doctype html>
+<html lang="uk">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FaceInsight - живий аналіз</title>
+<link rel="stylesheet" href="/static/theme.css">
+<style>
+  /* праворуч висить плаваюча панель - лишаємо їй місце, щоб не перекривала вміст */
+  .fi-wrap { max-width: 1120px; padding-right: 360px; }
+  @media (max-width: 900px) { .fi-wrap { padding-right: 0; } }
+  .stage { position: relative; background: #000; border: 1px solid var(--line);
+    border-radius: var(--radius); overflow: hidden; aspect-ratio: 16 / 9;
+    max-height: 50vh; margin: 0 auto 14px; }
+  .stage video { width: 100%; height: 100%; object-fit: contain; display: block; }
+  .stage .placeholder { position: absolute; inset: 0; display: grid; place-items: center; text-align: center;
+    color: var(--text-faint); font-size: 13px; padding: 20px; }
+  .stage .badge { position: absolute; left: 12px; top: 12px; }
+  .modes { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 14px; }
+  .rec { height: 5px; border-radius: 99px; background: var(--bg-sunken); overflow: hidden; margin-top: 9px; }
+  .rec i { display: block; height: 100%; background: var(--danger); width: 0; transition: width 1s linear; }
+  .cols { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  @media (max-width: 760px) { .cols { grid-template-columns: 1fr; } }
+  .fi-card h2 { font-size: 14px; margin: 0 0 8px; }
+</style>
+</head>
+<body class="fi-page"><div class="fi-wrap">
+  <div class="fi-topbar">
+    <span class="fi-logo"></span><span class="fi-brand">FaceInsight</span>
+    <nav><a class="fi-link" href="/">сесії</a><a class="fi-link" href="/mock">демо</a></nav>
+  </div>
+
+  <h1 class="fi-h1">Живий аналіз</h1>
+  <div class="fi-sub"><b>Камера</b> - аналіз власного обличчя, точніший за рахунок калібрування нейтралі.
+    <b>Вікно Meet</b> - читає всі обличчя в сітці учасників, розширення для цього не потрібне.</div>
+
+  <div class="stage">
+    <video id="view" autoplay muted playsinline></video>
+    <div class="placeholder" id="placeholder">Виберіть режим нижче -<br>картинка зʼявиться тут</div>
+    <span class="fi-tag ok badge" id="badge" hidden>аналіз іде</span>
+  </div>
+
+  <div class="modes">
+    <button class="fi-btn primary" id="cam">Камера</button>
+    <button class="fi-btn" id="screen">Захопити вікно Meet</button>
+    <button class="fi-btn" id="stop">Зупинити</button>
+  </div>
+
+  <div class="cols">
+    <div class="fi-card">
+      <h2>Запис для 3D-аватара</h2>
+      <div class="fi-note">60 секунд із камери у 720p. Саме цей запис дає якісний аватар: плитка Meet
+        пережата й дрібна. Повільно поверніть голову ліворуч і праворуч, потім просто поговоріть.</div>
+      <div style="margin-top:11px"><button class="fi-btn" id="rec3d">Записати 60 секунд</button></div>
+      <div class="rec" id="recbar" hidden><i></i></div>
+      <div class="fi-note" id="status3d" style="margin-top:9px"></div>
+    </div>
+    <div class="fi-card">
+      <h2>Розпізнавання мови</h2>
+      <div class="fi-note">Локальна модель, без субтитрів Meet. Для камери слухає мікрофон, для
+        захоплення вікна - звук вкладки (не забудьте галочку «Поділитися звуком»).</div>
+      <div style="margin-top:11px"><button class="fi-btn" id="speech">Розпізнавати мову</button></div>
+      <div class="fi-note" id="speechState" style="margin-top:9px"></div>
+    </div>
+  </div>
+
+  <div class="fi-warn" id="err" style="margin-top:12px"></div>
+  <div class="fi-note" style="margin-top:12px">Кадри йдуть лише на 127.0.0.1 і ніде не зберігаються;
+    у базу пишуться самі числа. Аналіз інших людей - тільки з їхньою згодою.</div>
+
+<script src="/static/panel.js"></script>
+<script src="/static/audiopump.js"></script>
+<script>
+  const panel = new FaceInsightPanel();
+  panel.setHealth('ok', 'сервіс готовий');
+  const view = document.getElementById('view');
+  const errorBox = document.getElementById('err');
+  const placeholder = document.getElementById('placeholder');
+  const badge = document.getElementById('badge');
+  let sessionId = null, timer = null, mode = null, busy = false;
+
+  const call = async (path, payload) => (await fetch(path, payload ? {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
+  } : {})).json();
+
+  const canvas = document.createElement('canvas');
+  const context = canvas.getContext('2d', { willReadFrequently: true });
+
+  function grab(maxSide) {
+    const scale = maxSide / Math.max(view.videoWidth, view.videoHeight);
+    canvas.width = Math.round(view.videoWidth * scale);
+    canvas.height = Math.round(view.videoHeight * scale);
+    context.drawImage(view, 0, 0, canvas.width, canvas.height);
+    return canvas.toDataURL('image/jpeg', 0.75);
+  }
+
+  async function tick() {
+    if (busy || !view.videoWidth || !sessionId) return;
+    busy = true;
+    try {
+      const multi = mode === 'screen';
+      const result = await call('/api/frame', {
+        session_id: sessionId, participant_id: multi ? 'екран' : 'я', ts: Date.now(),
+        image: grab(multi ? 640 : 320), max_faces: multi ? 5 : 1,
+      });
+      if (result.faces) {
+        panel.setStatus(`режим: вікно · облич у кадрі: ${result.faces.length}`);
+        result.faces.forEach((face, index) => panel.pushFrame('face' + index, 'обличчя ' + (index + 1), face));
+      } else if (!result.error) {
+        panel.setStatus(`режим: камера · ${result.signals && result.signals['надійність'] || ''}`);
+        panel.pushFrame('я', 'я', result);
+      }
+    } catch (error) {
+      errorBox.textContent = 'сервіс недоступний: ' + error.message;
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function startSession(kind) {
+    errorBox.textContent = '';
+    mode = kind;
+    try {
+      const stream = kind === 'cam'
+        ? await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 1280 }, height: { ideal: 720 } } })
+        : await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: 5 } });
+      view.srcObject = stream;
+      placeholder.hidden = true;
+    } catch (error) {
+      errorBox.textContent = 'не вдалося отримати відео: ' + error.message;
+      return;
+    }
+    const session = await call('/api/session/start', {
+      meet_id: kind, title: kind === 'cam' ? 'Камера' : 'Вікно Meet', consent_mode: kind === 'cam' ? 'self' : 'screen',
+    });
+    sessionId = session.session_id;
+    panel.setRunning(true);
+    panel.setResult([]);
+    panel.setStatus('аналіз запущено');
+    badge.hidden = false;
+    clearInterval(timer);
+    timer = setInterval(tick, 250);
+  }
+
+  async function stopSession() {
+    clearInterval(timer);
+    timer = null;
+    if (view.srcObject) view.srcObject.getTracks().forEach((track) => track.stop());
+    badge.hidden = true;
+    placeholder.hidden = false;
+    if (!sessionId) return;
+    const result = await call('/api/session/stop', { session_id: sessionId });
+    panel.setRunning(false);
+    panel.setStatus('сесію завершено');
+    panel.setResult([{ label: 'Звіт по сесії', href: result.report, hint: 'емоції, увага, теми' }]);
+    sessionId = null;
+  }
+
+  // Запис для 3D: 60 секунд із камери у 720p. Аватар будується саме з цього запису, а не з плитки Meet,
+  // бо та пережата до ~640x360 і на ній не лишається шкіри.
+  const status3d = document.getElementById('status3d');
+  const recbar = document.getElementById('recbar');
+  document.getElementById('rec3d').onclick = async () => {
+    if (!view.srcObject || mode !== 'cam') { status3d.textContent = 'спершу увімкніть камеру'; return; }
+    const chunks = [];
+    const recorder = new MediaRecorder(view.srcObject, { videoBitsPerSecond: 6e6 });
+    recorder.ondataavailable = (event) => chunks.push(event.data);
+    recorder.onstop = async () => {
+      recbar.hidden = true;
+      const blob = new Blob(chunks, { type: 'video/webm' });
+      status3d.textContent = `надсилаю ${(blob.size / 1e6).toFixed(1)} МБ…`;
+      const saved = await (await fetch('/api/capture', {
+        method: 'POST', headers: { 'X-Session-Id': sessionId || 'manual' }, body: blob })).json();
+      const build = await call('/api/avatar/build', {
+        session_id: sessionId || 'manual', 'запис': saved['запис'], dfov: 58 });
+      status3d.innerHTML = build['завдання']
+        ? `збірка запущена, близько 15 хвилин · <a class="fi-link" href="/avatar/${build['завдання']}" target="_blank">сторінка аватара</a>`
+        : 'не вдалося запустити збірку: ' + (build.error || '');
+    };
+    recorder.start();
+    recbar.hidden = false;
+    let left = 60;
+    status3d.textContent = 'запис… повільно поверніть голову ліворуч і праворуч, потім поговоріть.';
+    const countdown = setInterval(() => {
+      left -= 1;
+      recbar.firstElementChild.style.width = `${(60 - left) / 60 * 100}%`;
+      status3d.textContent = `запис… лишилось ${left} с`;
+      if (left <= 0) { clearInterval(countdown); recorder.stop(); }
+    }, 1000);
+  };
+
+  // Розпізнавання мови з того самого потоку: для камери це мікрофон, для захоплення вікна - звук Meet.
+  const speechState = document.getElementById('speechState');
+  let pump = null;
+  document.getElementById('speech').onclick = async () => {
+    const button = document.getElementById('speech');
+    if (pump) {
+      pump.stop(); pump = null;
+      button.textContent = 'Розпізнавати мову'; button.className = 'fi-btn';
+      panel.setSpeech(false); speechState.textContent = 'зупинено';
+      return;
+    }
+    if (!sessionId) { speechState.textContent = 'спершу увімкніть камеру або захоплення'; return; }
+    let stream = view.srcObject;
+    if (!stream || !stream.getAudioTracks().length) {
+      try {
+        stream = mode === 'screen'
+          ? await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true })
+          : await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true } });
+      } catch (error) {
+        speechState.textContent = 'звук недоступний: ' + error.message;
+        return;
+      }
+    }
+    if (!stream.getAudioTracks().length) {
+      speechState.textContent = 'у потоці немає звуку: при захопленні вкладки поставте галочку «Поділитися звуком»';
+      return;
+    }
+    let chunks = 0;
+    pump = new AudioPump({
+      stream, kind: mode === 'screen' ? 'tab' : 'mic', audible: false,
+      onChunk: async (blob, kind, offset) => {
+        const response = await fetch('/api/audio', {
+          method: 'POST',
+          headers: { 'Content-Type': 'audio/wav', 'X-Session-Id': sessionId, 'X-Source': kind,
+                     'X-Offset': String(offset) },
+          body: blob,
+        });
+        const data = await response.json();
+        panel.setSpeech(true, '', (chunks += 1));
+        if (data['репліки'] && data['репліки'].length) {
+          speechState.textContent = 'розпізнано: ' + data['репліки'].map((r) => r['текст']).join(' ');
+        }
+      },
+    });
+    button.textContent = 'Мова: запис';
+    button.className = 'fi-btn primary';
+    panel.setSpeech(true, '', 0);
+    speechState.textContent = 'слухаю… перший шматок буде за 15 секунд';
+  };
+
+  document.getElementById('cam').onclick = () => startSession('cam');
+  document.getElementById('screen').onclick = () => startSession('screen');
+  document.getElementById('stop').onclick = stopSession;
+  panel.onToggle = () => (sessionId ? stopSession() : startSession(mode || 'cam'));
+  panel.onSpeech = () => document.getElementById('speech').click();
+  panel.onRecord = () => document.getElementById('rec3d').click();
+  panel.onAvatar = () => document.getElementById('rec3d').click();
+  panel.setStatus('виберіть режим ліворуч');
+</script>
+</div></body>
+</html>

@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="uk">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FaceInsight - демо дзвінка</title>
+<style>
+  /* Нейтральний інтерфейс відеодзвінка для демо: без чужих логотипів, лише щоб показати панель у контексті.
+     У Google Meet розширення додає рівно ту саму панель поверх зустрічі. */
+  html, body { margin: 0; height: 100%; background: #1e1f22; font-family: "Segoe UI", system-ui, sans-serif;
+    color: #e8eaed; overflow: hidden; }
+  .call { position: absolute; inset: 0 360px 80px 0; padding: 20px; box-sizing: border-box; }
+  .tile { position: relative; width: 100%; height: 100%; border-radius: 14px; overflow: hidden; background: #2b2d31; }
+  .tile video { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .name { position: absolute; left: 14px; bottom: 14px; font-size: 15px; font-weight: 600;
+    background: rgba(0,0,0,.45); padding: 4px 10px; border-radius: 8px; }
+  .caption { position: absolute; left: 50%; bottom: 60px; transform: translateX(-50%); max-width: 72%;
+    background: rgba(0,0,0,.72); padding: 8px 14px; border-radius: 8px; font-size: 18px; line-height: 1.35;
+    text-align: center; }
+  .caption b { color: #8ab4f8; font-weight: 600; margin-right: 6px; }
+  .bar { position: absolute; left: 0; right: 360px; bottom: 0; height: 80px; display: flex; align-items: center;
+    justify-content: center; gap: 14px; }
+  .bar span { width: 48px; height: 48px; border-radius: 50%; background: #3c4043; display: grid; place-items: center;
+    font-size: 20px; }
+  .bar span.end { background: #ea4335; width: 64px; border-radius: 24px; }
+  .clock { position: absolute; left: 22px; bottom: 28px; font-size: 15px; color: #bdc1c6; }
+</style>
+</head>
+<body>
+  <!-- data-participant-id - як у плитки Meet: з нього сервіс складає імʼя аватара -->
+  <div class="call">
+    <div class="tile" data-participant-id="spaces/demo/devices/1">
+      <video id="tile" muted playsinline></video>
+      <span class="name" id="name">Валентин</span>
+      <div class="caption" id="caption" hidden></div>
+    </div>
+  </div>
+  <div class="bar"><span>🎙</span><span>📷</span><span>💬</span><span class="end">✆</span></div>
+  <div class="clock" id="clock"></div>
+
+<link rel="stylesheet" href="/static/theme.css">
+<script src="/static/capture.js"></script>
+<script src="/static/panel.js"></script>
+<script>
+  // Та сама логіка, що в розширенні (content.js): сесія, кадри з записом для 3D, учасники, стеження за
+  // збіркою аватара. Різниця одна - сторінка сама ходить до локального сервісу, без службового воркера.
+  // Відео плитки - запис камери; ?video=captures/<файл>.mp4 (з data/), ?name=Ім'я, ?loop=1.
+  const params = new URLSearchParams(location.search);
+  const video = document.getElementById('tile');
+  const displayName = params.get('name') || 'Валентин';
+  document.getElementById('name').textContent = displayName;
+  video.src = '/media/' + (params.get('video') || 'captures/9dcfc8f92118.mp4');
+  video.loop = params.get('loop') === '1';
+  video.addEventListener('ended', () => { window.demoEnded = true; });
+  video.play().catch(() => {});
+
+  const tick = () => {
+    const now = new Date();
+    document.getElementById('clock').textContent =
+      `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')} · демо`;
+  };
+  tick();
+  setInterval(tick, 10000);
+
+  const panel = new FaceInsightPanel();
+  panel.setHealth('ok', 'сервіс готовий');
+  let sessionId = null, running = false, liveTimer = null, watchTimer = null;
+  const knownNames = {};
+
+  async function call(path, payload) {
+    const options = payload ? { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify(payload) } : {};
+    return (await fetch(path, options)).json();
+  }
+
+  const capture = new FaceInsightCapture({
+    fps: 4,
+    size: 720,  // як у розширенні під час аналізу: кадри йдуть і на аналіз, і на 3D
+    onTiles(tiles) {
+      if (!running) return;
+      for (const tile of tiles) {
+        if (knownNames[tile.id] === tile.name) continue;
+        knownNames[tile.id] = tile.name;
+        call('/api/participant', { session_id: sessionId, participant_id: tile.id, display_name: tile.name, consent: true });
+      }
+    },
+    async sendFrame(payload) {
+      if (!running) return;
+      const result = await call('/api/frame', { session_id: sessionId, ...payload, record: true });
+      if (result && !result.error && !result.skipped) {
+        panel.pushFrame(payload.participant_id, payload.name, result);
+        if (result.found) panel.setRecord(true, '', (panel.recorded || 0) + 1);
+      }
+    },
+  });
+
+  // етапи збірки людською мовою - ті самі, що в розширенні
+  const BUILD_STAGE = {
+    'у черзі': 'стаю в чергу', 'конвертація': 'готую відео', 'збірка': 'готую кадри',
+    'підготовка': 'готую кадри', 'відсів': 'відсіваю кадри без обличчя', 'трекінг': 'шукаю рухи голови',
+    'навчання': 'навчаю модель', 'метрики': 'рахую якість', '3D-сцена': 'збираю 3D-сцену',
+  };
+
+  function watchAvatars(page, jobIds) {
+    const row = (hint, label = 'Звіт по зустрічі') => panel.setResult([{ label, href: page, hint }]);
+    const check = async () => {
+      const jobs = (await call('/api/avatar/jobs')).jobs || {};
+      const stages = jobIds.map((jobId) => (jobs[jobId] && jobs[jobId]['стан']) || 'у черзі');
+      const done = stages.filter((stage) => stage === 'готово').length;
+      const failed = stages.filter((stage) => stage === 'помилка').length;
+      window.demoStage = stages.join(',');
+      if (done + failed === jobIds.length) {
+        clearInterval(watchTimer);
+        if (done) {
+          row('готово', 'Відкрити звіт і 3D-аватар');
+          panel.setStatus('звіт готовий - аналітика й 3D на одній сторінці');
+        } else {
+          row('3D не вдалося');
+        }
+        return;
+      }
+      const active = stages.find((stage) => !['готово', 'помилка', 'у черзі'].includes(stage)) || 'у черзі';
+      row(BUILD_STAGE[active] || active);
+    };
+    check();
+    watchTimer = setInterval(check, 10000);
+  }
+
+  async function start() {
+    const session = await call('/api/session/start', {
+      meet_id: 'demo', title: params.get('title') || 'Демо-дзвінок', consent_mode: 'self' });
+    sessionId = session.session_id;
+    window.demoSession = sessionId;
+    running = true;
+    panel.recorded = 0;
+    panel.setRunning(true);
+    panel.setResult([]);
+    panel.setHealth('ok', 'аналіз іде');
+    panel.setStatus('кадри для 3D пишуться · у записі немає звуку, тож мова мовчить');
+    panel.setRecord(true, '', 0);
+    capture.start();
+    panel.startCalibration();
+    liveTimer = setInterval(async () => {
+      const live = await call('/api/live?session_id=' + sessionId);
+      if (live && !live.error) panel.renderTopics(live['теми'], live['останні репліки']);
+    }, 3000);
+  }
+
+  async function stop() {
+    panel.stopCalibration();
+    running = false;
+    capture.stop();
+    clearInterval(liveTimer);
+    const result = await call('/api/session/stop', { session_id: sessionId });
+    panel.setRunning(false);
+    panel.setHealth('ok', 'сервіс готовий');
+    panel.setStatus('сесію завершено');
+    const builds = (result && result['аватари']) || [];
+    window.demoBuilds = builds.map((item) => item['завдання']);
+    if (builds.length) {
+      panel.setResult([{ label: 'Звіт по зустрічі', href: result.report, hint: 'збираю 3D…' }]);
+      watchAvatars(result.report, window.demoBuilds);
+    } else {
+      panel.setResult([{ label: 'Звіт по зустрічі', href: result.report, hint: 'аналітика готова' }]);
+    }
+  }
+
+  panel.onToggle = () => (running ? stop() : start());
+  panel.setStatus('дзвінок іде · натисніть «Почати аналіз»');
+</script>
+</body>
+</html>
